@@ -55,7 +55,7 @@ def _timeout_handler(signum, frame):
 signal.signal(signal.SIGALRM, _timeout_handler)
 
 
-def mitgcm_pipeline(client, region_list, output_dir, run_new, ASF, LLL, CG, scalar, Bessels, timemean_removal_method, taper_SF, coarsen, max_dates):
+def mitgcm_pipeline(client, region_list, output_dir, run_new, ASF, LLL, CG, scalar, Bessels, timemean_removal_method, taper_SF, coarsen, slice_dim, slice_range, max_dates):
 
     output_dir_tmp = output_dir
     dates = [f"{str(year).zfill(4)}{str(month).zfill(2)}{str(day).zfill(2)}" for year in [2011, 2012] for month in range(1, 13) for day in range(1, 32)]
@@ -70,12 +70,17 @@ def mitgcm_pipeline(client, region_list, output_dir, run_new, ASF, LLL, CG, scal
     # Remove dates after cutoff, in case already processed
     # dates = [date for date in dates if date >= "20120206"]
 
-    for idx, date in enumerate(dates):
+    list_of_slice_ranges = [(start, min(start + 20, 200)) for start in range(0, 200, 20)]
+
+    for idx in range(len(dates)):
+        date = dates[idx]
         if max_dates and int(date) > int(max_dates):
             print(f"Reached max_dates limit of {max_dates}. Stopping further processing.")
             break
         print(f"Processing date: {date}")
-
+        current_slice_range = slice_range
+        if slice_range == "loop":
+            current_slice_range = list_of_slice_ranges[idx % len(list_of_slice_ranges)]
         for region in region_list:
 
             output_dir = f"{output_dir_tmp}/{region}"
@@ -90,6 +95,8 @@ def mitgcm_pipeline(client, region_list, output_dir, run_new, ASF, LLL, CG, scal
             suffix += "_LLL" if LLL else ""
             suffix += "_Bessels" if Bessels else ""
             suffix += "_tapered" if taper_SF else ""
+            suffix += f"_swath_slice_{slice_dim}{current_slice_range[0]}to{current_slice_range[1]}" if slice_dim else ""
+            # suffix += "_pseudo-science" if slice_range == "loop" else "_pseudo-fast"
             suffix += "_CG" if CG else ""
             print(f"Output filename suffix: {suffix}")
 
@@ -124,7 +131,9 @@ def mitgcm_pipeline(client, region_list, output_dir, run_new, ASF, LLL, CG, scal
                     LLL=LLL,
                     timemean_removal_method=timemean_removal_method,
                     taper_SF=taper_SF,
-                    coarsen=coarsen
+                    coarsen=coarsen,
+                    slice_dim=slice_dim,
+                    slice_range=current_slice_range,
                 )
                 # client.run(gc.collect)
 
@@ -145,23 +154,26 @@ if __name__ == "__main__":
     LLL = True
     CG = True
     scalar = None
-    Bessels = True
+    Bessels = False
     timemean_removal_method = "snapshot_mean"  # options: None, "snapshot_mean"
-    taper_SF = True
+    taper_SF = False
     coarsen = None # coarsen from 1/48 deg to 1/9.6 deg resolution
+    slice_dim = None # slice data like swath to investigate coarse-graining issues
+    # slice_range = (100,120) 
+    slice_range = None
 
     region_list = [
         'acc', 
         'nwpacific', 
         'capebasin', 
-        'labradorsea', 
-        'newcaledonia', 
-        'nwaustralia', 
-        'westatlantic',
+        # 'labradorsea', 
+        # 'newcaledonia', 
+        # 'nwaustralia', 
+        # 'westatlantic',
         ]
 
-    output_dir = "data/MITgcm/2026-06-01"
+    output_dir = "data/MITgcm/2026-08-10"
     run_new = False
-    max_dates = False # set to a string representing an integer to limit number of dates processed for testing
+    max_dates = "20120913" # set to a string representing an integer to limit number of dates processed for testing
 
-    mitgcm_pipeline(client, region_list, output_dir, run_new, ASF, LLL, CG, scalar, Bessels, timemean_removal_method, taper_SF, coarsen, max_dates)
+    mitgcm_pipeline(client, region_list, output_dir, run_new, ASF, LLL, CG, scalar, Bessels, timemean_removal_method, taper_SF, coarsen, slice_dim, slice_range, max_dates)

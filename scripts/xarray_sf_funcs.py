@@ -1,16 +1,20 @@
-import dask.delayed
-import numpy as np
-import xarray as xr
-from scipy.special import jv
-from scipy.ndimage import gaussian_filter, uniform_filter
-import h5py
-import dask
-from astropy.convolution import convolve_fft, Tophat2DKernel
-from copy import copy
-import dask.bag as db
-import pandas as pd
+#!/usr/bin/env python3
+
 import glob
 import time
+from copy import copy
+
+import dask
+import dask.bag as db
+import dask.delayed
+import h5py
+import numpy as np
+import pandas as pd
+import xarray as xr
+from astropy.convolution import Tophat2DKernel, convolve_fft
+from scipy import signal
+from scipy.ndimage import gaussian_filter, uniform_filter
+from scipy.special import jv
 
 # _SWOT_L4_CACHE = None
 
@@ -42,7 +46,7 @@ def shift_fields(ds, var, shifts, shift_func):
 
     return shifted_fields
 
-@dask.delayed
+# @dask.delayed
 def compute_asf(
     ds,
     shiftnum=1,
@@ -56,6 +60,7 @@ def compute_asf(
     yvar="y",
     shift_func="roll",
     just_mean=False,
+    return_all_terms=False,
 ):
     ds_tmp = ds.copy()
 
@@ -95,6 +100,51 @@ def compute_asf(
     if qvar:
         q_adv_shifts = shift_fields(ds_tmp, f"advection_{qvar}", shifts, shift_func)
 
+    ds_tmp[f"{uvar}d{uvar}d{xvar}"] = ds_tmp[uvar] * ds_tmp[f"d{uvar}d{xvar}"]
+    ds_tmp[f"{vvar}d{vvar}d{yvar}"] = ds_tmp[vvar] * ds_tmp[f"d{vvar}d{yvar}"]
+    ds_tmp[f"{uvar}d{vvar}d{xvar}"] = ds_tmp[uvar] * ds_tmp[f"d{vvar}d{xvar}"]
+    ds_tmp[f"{vvar}d{uvar}d{yvar}"] = ds_tmp[vvar] * ds_tmp[f"d{uvar}d{yvar}"]
+
+    ududx_shifts = shift_fields(ds_tmp, f"{uvar}d{uvar}d{xvar}", shifts, shift_func)
+    vdvdy_shifts = shift_fields(ds_tmp, f"{vvar}d{vvar}d{yvar}", shifts, shift_func)
+    udvdx_shifts = shift_fields(ds_tmp, f"{uvar}d{vvar}d{xvar}", shifts, shift_func)
+    vdudy_shifts = shift_fields(ds_tmp, f"{vvar}d{uvar}d{yvar}", shifts, shift_func)
+
+    if return_all_terms:
+        for direction in shifts.keys():
+            ds_tmp[f"u_shifted_{direction}"] = u_shifts[f"{uvar}_shifted_{direction}"]
+            ds_tmp[f"v_shifted_{direction}"] = v_shifts[f"{vvar}_shifted_{direction}"]
+            ds_tmp[f"advection_{uvar}_shifted_{direction}"] = u_adv_shifts[f"advection_{uvar}_shifted_{direction}"]
+            ds_tmp[f"advection_{vvar}_shifted_{direction}"] = v_adv_shifts[f"advection_{vvar}_shifted_{direction}"]
+
+            ds_tmp[f"delta_u_{direction}"] = u_shifts[f"{uvar}_shifted_{direction}"] - ds_tmp[uvar]
+            ds_tmp[f"delta_v_{direction}"] = v_shifts[f"{vvar}_shifted_{direction}"] - ds_tmp[vvar]
+            ds_tmp[f"delta_adv_u_{direction}"] = u_adv_shifts[f"advection_{uvar}_shifted_{direction}"] - ds_tmp[f"advection_{uvar}"]
+            ds_tmp[f"delta_adv_v_{direction}"] = v_adv_shifts[f"advection_{vvar}_shifted_{direction}"] - ds_tmp[f"advection_{vvar}"]
+
+            ds_tmp[f"asf_term1_{direction}"] = ds_tmp[f"delta_adv_u_{direction}"] * ds_tmp[f"delta_u_{direction}"]
+            ds_tmp[f"asf_term2_{direction}"] = ds_tmp[f"delta_adv_v_{direction}"] * ds_tmp[f"delta_v_{direction}"]
+            ds_tmp[f"asf_shift_{direction}"] = ds_tmp[f"asf_term1_{direction}"] + ds_tmp[f"asf_term2_{direction}"]
+
+            ds_tmp[f"delta_ududx_{direction}"] = ududx_shifts[f"{uvar}d{uvar}d{xvar}_shifted_{direction}"] - ds_tmp[f"{uvar}d{uvar}d{xvar}"]
+            ds_tmp[f"delta_vdvdy_{direction}"] = vdvdy_shifts[f"{vvar}d{vvar}d{yvar}_shifted_{direction}"] - ds_tmp[f"{vvar}d{vvar}d{yvar}"]
+            ds_tmp[f"delta_udvdx_{direction}"] = udvdx_shifts[f"{uvar}d{vvar}d{xvar}_shifted_{direction}"] - ds_tmp[f"{uvar}d{vvar}d{xvar}"]
+            ds_tmp[f"delta_vdudy_{direction}"] = vdudy_shifts[f"{vvar}d{uvar}d{yvar}_shifted_{direction}"] - ds_tmp[f"{vvar}d{uvar}d{yvar}"]
+
+            ds_tmp[f"asf_divterm_{direction}"] = ds_tmp[f"delta_u_{direction}"] * ds_tmp[f"delta_ududx_{direction}"] + ds_tmp[f"delta_v_{direction}"] * ds_tmp[f"delta_vdvdy_{direction}"]
+            ds_tmp[f"asf_rotterm_{direction}"] = ds_tmp[f"delta_u_{direction}"] * ds_tmp[f"delta_vdudy_{direction}"] + ds_tmp[f"delta_v_{direction}"] * ds_tmp[f"delta_udvdx_{direction}"]
+
+        # average all terms over the shifts
+        for term in ["delta_u", "delta_v", "delta_adv_u", "delta_adv_v", "asf_term1", "asf_term2", "asf_shift", "delta_ududx", "delta_vdvdy", "delta_udvdx", "delta_vdudy", "asf_divterm", "asf_rotterm"]:
+            ds_tmp[f"{term}_mean"] = xr.DataArray(
+                np.nanmean([ds_tmp[f"{term}_{direction}"] for direction in shifts.keys()], axis=0),
+                dims=ds_tmp[f"{term}_{list(shifts.keys())[0]}"].dims,
+            )
+        # rename asf_shift_mean to asf_mean
+        ds_tmp["asf_mean"] = ds_tmp["asf_shift_mean"]
+        return ds_tmp.mean(dim=[xvar, yvar], skipna=True)
+
+
 
     asf_shifts = {}
     asfq_shifts = {}
@@ -113,8 +163,8 @@ def compute_asf(
             ) * (q_shifts[f"{qvar}_shifted_{direction}"] - ds_tmp[qvar])
 
     asf_shift_keys = list(asf_shifts.keys())
-    asf_average = sum(asf_shifts[key] for key in asf_shift_keys) / len(asf_shift_keys)
-
+    # asf_average = sum(asf_shifts[key] for key in asf_shift_keys) / len(asf_shift_keys)
+    asf_average = np.nanmean([asf_shifts[key] for key in asf_shift_keys], axis=0)
 
     if qvar:
         asfq_shift_keys = list(asfq_shifts.keys())
@@ -415,22 +465,28 @@ def add_blur(ds, var, blur_radius=1, xvar="x", yvar="y", min_periods=2):
 
     return ds
 
-@dask.delayed
+# @dask.delayed
 def get_bessels(
     ds,
     var,
     xvar,
     yvar=None,
     taper_SF=True,
+    cut_SF_end_factor=None,
     periodic=True,
     dx=None,
     dy=None,
     N=None,
     multi_sfs=False,
     Kname="K",
+    power=1,
 ):
     
     ds_tmp = copy(ds)
+
+    if cut_SF_end_factor is not None:
+        ds_tmp = ds_tmp.isel(shiftnum=slice(0, int(len(ds_tmp["shiftnum"]) * cut_SF_end_factor)))
+
 
     if dx is None:
         dx = abs(ds_tmp[f"{xvar}"][0] - ds_tmp[f"{xvar}"][1]).values
@@ -460,7 +516,7 @@ def get_bessels(
     # Taper the structure function if specified
     if taper_SF:
         sf = ds_tmp[var]
-        sf_tapered = sf * np.sin(np.linspace(np.pi / 2, np.pi, len(sf)))[:, np.newaxis] # note to try different power of the sine function to see how it affects the results, e.g. np.sin(np.linspace(np.pi / 2, np.pi, len(sf)))[:, np.newaxis]**2
+        sf_tapered = sf * np.sin(np.linspace(np.pi / 2, np.pi, len(sf)))[:, np.newaxis]**power # note to try different power of the sine function to see how it affects the results, e.g. np.sin(np.linspace(np.pi / 2, np.pi, len(sf)))[:, np.newaxis]**2
         ds_tmp[f"{var}_tapered"] = sf_tapered
         var = f"{var}_tapered"
 
@@ -699,6 +755,7 @@ def coarse_grain(
     dx=1,
     dy=1,
     size=1,
+    return_all_terms=False,
 ):
     ds_tmp = ds.copy()
 
@@ -763,6 +820,10 @@ def coarse_grain(
     ds_tmp["dvldx"] = ds_tmp["vl"].differentiate(xvar) / dx
     ds_tmp["dvldy"] = ds_tmp["vl"].differentiate(yvar) / dy
 
+    ds_tmp["term1_EFluxCG"] = ds_tmp["tau_uu"] * ds_tmp["duldx"]
+    ds_tmp["term2_EFluxCG"] = ds_tmp["tau_uv"] * (ds_tmp["dvldx"] + ds_tmp["duldy"])
+    ds_tmp["term3_EFluxCG"] = ds_tmp["tau_vv"] * ds_tmp["dvldy"]
+
     ds_tmp["EFlux_coarse_grain"] = -(
         ds_tmp["tau_uu"] * ds_tmp["duldx"]
         + ds_tmp["tau_uv"] * (ds_tmp["dvldx"] + ds_tmp["duldy"])
@@ -807,7 +868,11 @@ def coarse_grain(
             ds_tmp["qFlux_coarse_grain"].mean(dim=[xvar, yvar], skipna=True).values,
         )
     
-    return ds_tmp["EFlux_coarse_grain"].mean(dim=[xvar, yvar], skipna=True).values
+    if return_all_terms:
+        # print(ds_tmp)
+        return ds_tmp.mean(dim=[xvar, yvar], skipna=True)
+    else:
+        return ds_tmp["EFlux_coarse_grain"].mean(dim=[xvar, yvar], skipna=True).values
 
 @dask.delayed
 def compute_fourier_flux_finufft(ds, xvar="x", yvar="y", uvar="u", vvar="v", dx=1, dy=1):
@@ -1033,9 +1098,11 @@ def format_datasets(ds_list_computed, dx, dy, sf_type="asf", xvar="x", yvar="y",
         }
     )
 
-    ds_computed[f"{sf_type}_mean"] = sum(
-        ds_computed[var] for var in ds_computed.data_vars
-    ) / len(ds_computed.data_vars)
+    ds_computed[f"{sf_type}_mean"] = xr.DataArray(
+        np.nanmean([ds_computed[var] for var in ds_computed.data_vars], axis=0),
+        dims=["shiftnum"],
+        attrs={"long_name": f"Mean of {sf_type} across all directions using np.nanmean"}
+    )
 
     return ds_computed
 
@@ -1266,7 +1333,8 @@ def compute_and_save_llc4320(
     scalar=None,
     taper_SF=False,
     coarsen=None,
-
+    slice_dim=None,
+    slice_range=None
 ):
     # Load data
 
@@ -1304,8 +1372,6 @@ def compute_and_save_llc4320(
         filename += "_timemean_removed_snapshot_mean"
         print("Removed time mean from Eta")
 
-
-
     # Calculate geostrophic velocities and advection
     ds["dEtadx"] = ds["Eta"].differentiate("i") / ds["DXV"]
     ds["dEtady"] = ds["Eta"].differentiate("j") / ds["DYU"]
@@ -1340,6 +1406,15 @@ def compute_and_save_llc4320(
     ecco_dx_est = ds["DXV"].mean().values * coarsen if coarsen else ds["DXV"].mean().values
     ecco_dy_est = ds["DYU"].mean().values * coarsen if coarsen else ds["DYU"].mean().values
 
+    # if slice_dim == "i":
+    #     ds = ds.sel(i=slice(slice_range[0], slice_range[1]))
+    #     filename += f"_swath_slice_{slice_dim}{slice_range[0]}to{slice_range[1]}"
+    # elif slice_dim == "j":
+    #     ds = ds.sel(j=slice(slice_range[0], slice_range[1]))
+    #     filename += f"_swath_slice_{slice_dim}{slice_range[0]}to{slice_range[1]}"
+    # print(f"Sliced dataset to {slice_dim}={slice_range[0]}:{slice_range[1]}")
+    # filename += "_pseudo-science"
+    # filename += "_pseudo-fast"
     if ASF:
 
         if scalar:
@@ -1631,7 +1706,7 @@ def compute_and_save_llc4320(
                 qvar=scalar,
                 dx=ecco_dx_est,
                 dy=ecco_dy_est,
-                kwargs={"kernel": Tophat2DKernel(s)},
+                kwargs={"kernel": Tophat2DKernel(s), "fill_value": np.nan},
             )
             for s in sizes
             for i in range(len(ds["time"]))
@@ -1725,6 +1800,7 @@ def compute_and_save_simswot(
     mean_filepath=None,
     region_name="acc",
     cycle_num='001',
+    pass_num=None,
     cycle_group=None,
     lat_north=60,
     lat_south=-60,
@@ -1754,6 +1830,9 @@ def compute_and_save_simswot(
 
         # Drop filepaths that do not contain the cycle number
         file_paths = [fp for fp in file_paths if f"Expert_{cycle_num}_" in fp]
+        if pass_num is not None:
+            file_paths = [fp for fp in file_paths if f"Expert_{cycle_num}_{pass_num}_" in fp]
+            filename += f"_pass_{pass_num}"
 
         ds = load_and_pad_swath_datasets(
             file_paths=file_paths,
@@ -1791,6 +1870,10 @@ def compute_and_save_simswot(
     if timemean_removal_method == "cycle_mean":
         print("Loading cycle-meaned .nc files and padding them to the maximum number of lines.")
         mean_file_paths = glob.glob(mean_filepath)
+
+        if pass_num is not None:
+            mean_file_paths = [fp for fp in mean_file_paths if f"Expert_Pass-{pass_num}_" in fp]
+            print(f"Filtered cycle-mean datasets to pass {pass_num}. Number of cycle-mean datasets after filtering: {len(mean_file_paths)}")
 
         ds_cyclemean = load_and_pad_swath_datasets(
             file_paths=mean_file_paths,
@@ -2116,7 +2199,7 @@ def compute_and_save_simswot(
         print("Delayed coarse graining")
 
         ds_cg_list = [
-            delayed_coarse_grain(
+            coarse_grain(
                 ds.isel(swath_num=i),
                 filter="astropy",
                 uvar=uvar,
@@ -2126,7 +2209,7 @@ def compute_and_save_simswot(
                 qvar=scalar,
                 dx=swot_dx,
                 dy=swot_dx,
-                kwargs={"kernel": Tophat2DKernel(s)},
+                kwargs={"kernel": Tophat2DKernel(s), "fill_value": np.nan},
             )
             for s in sizes
             for i in range(len(ds['swath_num']))
@@ -2134,7 +2217,8 @@ def compute_and_save_simswot(
 
         print("Set up coarse graining")
 
-        ds_cg_list_computed = dask.compute(*ds_cg_list)
+        # ds_cg_list_computed = dask.compute(*ds_cg_list)
+        ds_cg_list_computed = ds_cg_list
         print("Computed coarse graining")
 
 
@@ -2227,6 +2311,7 @@ def compute_and_save_SWOT_L3(
     mean_filepath=None,
     region_name="acc",
     cycle_num="001",
+    pass_num=None,
     lat_north=60,
     lat_south=-60,
     lon_west=-180,
@@ -2234,13 +2319,17 @@ def compute_and_save_SWOT_L3(
     outpath="data/SWOT_L3/",
     reduce_xd_num=1,
     timemean_removal_method=None,
+    ASF=True,
     CG=False,
     LLL=False,
     Bessels=False,
     taper_SF=False,
     scalar=None,
     coarsen=None,
-    filter_vels=False,
+    lowpass_filter=False,
+    uvar="ugos_filtered",
+    vvar="vgos_filtered",
+    vels_from_ssha=False,
     flip_swath=False,    
 ):
     # Load data
@@ -2250,56 +2339,89 @@ def compute_and_save_SWOT_L3(
     print(f"Loading data from {filepath}")
 
     file_paths = glob.glob(filepath)
-    print("Defined file paths with glob")
 
-    uvar = "ugos_filtered" if filter_vels else "ugos_unfiltered"
-    vvar = "vgos_filtered" if filter_vels else "vgos_unfiltered"
+    file_paths = [fp for fp in file_paths if f"Expert_{cycle_num}_" in fp]
+    if pass_num is not None:
+        file_paths = [fp for fp in file_paths if f"Expert_{cycle_num}_{pass_num}_" in fp]
+        filename += f"_pass_{pass_num}"
 
-    print(f"Number of datasets: {len(file_paths)}")
-    ds = load_and_pad_swath_datasets(
-        file_paths=file_paths,
-        variables=["time", uvar, vvar],
-        line_dim="num_lines",
-        concat_dim="swath_num",
-        pass_attr="GET",
-        coarsen=coarsen
-    )
-
+    if vels_from_ssha:
+        ds = load_and_pad_swath_datasets(
+            file_paths=file_paths,
+            variables=["time", "ssha_filtered"],
+            line_dim="num_lines",
+            concat_dim="swath_num",
+            pass_attr="GET",
+            coarsen=coarsen
+        )
+    else:
+        ds = load_and_pad_swath_datasets(
+            file_paths=file_paths,
+            variables=["time", uvar, vvar],
+            line_dim="num_lines",
+            concat_dim="swath_num",
+            pass_attr="GET",
+            coarsen=coarsen
+        )
+    # print(ds)
     if coarsen:
         new_resolution_string = f"{(48 / coarsen):.1f}"
         filename += f"_coarsen_to_1div{new_resolution_string}deg"
         print(f"Coarsened data by a factor of {coarsen} to approximately 1/{new_resolution_string} degree resolution")
 
-
     if timemean_removal_method == "cycle_mean":
         print("Loading cycle-meaned .nc files and padding them to the maximum number of lines.")
         mean_file_paths = glob.glob(mean_filepath)
-        print(f"Number of cycle-mean datasets: {len(mean_file_paths)}")
 
-        ds_cyclemean = load_and_pad_swath_datasets(
-            file_paths=mean_file_paths,
-            variables=[
-                "time",
-                uvar,
-                vvar
-            ],
-            line_dim="num_lines",
-            concat_dim="swath_num",
-            pass_attr="pass_number",
-            coarsen=coarsen,
-        )
+        if pass_num is not None:
+            mean_file_paths = [fp for fp in mean_file_paths if f"Expert_Pass-{pass_num}_" in fp]
+            print(f"Filtered cycle-mean datasets to pass {pass_num}. Number of cycle-mean datasets after filtering: {len(mean_file_paths)}")
+
+
+        if vels_from_ssha:
+            ds_cyclemean = load_and_pad_swath_datasets(
+                file_paths=mean_file_paths,
+                variables=[
+                    "time",
+                    "ssha_filtered"
+                ],
+                line_dim="num_lines",
+                concat_dim="swath_num",
+                pass_attr="pass_number",
+                coarsen=coarsen,
+            )
+
+        else:
+            ds_cyclemean = load_and_pad_swath_datasets(
+                file_paths=mean_file_paths,
+                variables=[
+                    "time",
+                    uvar,
+                    vvar
+                ],
+                line_dim="num_lines",
+                concat_dim="swath_num",
+                pass_attr="pass_number",
+                coarsen=coarsen,
+            )
 
         # ds and ds_cyclemean may have different swath_nums so we need to align them along the swath_num dimension before subtraction, and we want to keep only the swath_nums that are present in both datasets
         ds, ds_cyclemean = xr.align(ds, ds_cyclemean, join="inner", exclude=["num_lines", "num_pixels"])
 
-        print(f"Aligned datasets along swath_num dimension. Number of ds swaths after alignment: {len(ds['swath_num'])}, number of cycle-mean swaths after alignment: {len(ds_cyclemean['swath_num'])}")
+        print(f"Dataset shape after alignment: {ds.sizes}, cycle-mean dataset shape after alignment: {ds_cyclemean.sizes}")
 
-        ds[uvar] = ds[uvar] - ds_cyclemean[uvar]
-        ds[vvar] = ds[vvar] - ds_cyclemean[vvar]
+        # print(f"Aligned datasets along swath_num dimension. Number of ds swaths after alignment: {len(ds['swath_num'])}, number of cycle-mean swaths after alignment: {len(ds_cyclemean['swath_num'])}")
+
+        if vels_from_ssha:
+            ds['ssha_filtered'] = ds['ssha_filtered'] - ds_cyclemean['ssha_filtered']
+            print("Removed timemean from SSHa with cycle-mean files.")
+        else:
+            ds[uvar] = ds[uvar] - ds_cyclemean[uvar]
+            ds[vvar] = ds[vvar] - ds_cyclemean[vvar]
+
+            print("Removed timemean from geostrophic velocities with cycle-mean files.")
 
         filename += "_timemean_removed_cycle_mean"
-        print("Removed timemean from geostrophic velocities with cycle-mean files.")
-
 
     lat_indexer = ((ds["latitude"] >= lat_south) &
                    (ds["latitude"] <= lat_north)).compute()
@@ -2307,7 +2429,7 @@ def compute_and_save_SWOT_L3(
                    (ds["longitude"] >= lon_west)).compute()
     
     ds = ds.where(lat_indexer & lon_indexer, drop=True)
-    print("Filtered datasets by region")
+    print(f"Dataset shape after filtering by region: {ds.sizes}")
 
     # Determine if satellite swath leans toward the northeast or northwest
     
@@ -2344,66 +2466,170 @@ def compute_and_save_SWOT_L3(
 
     swot_dx = 2000 * coarsen if coarsen else 2000
 
-    # Calculate advection
-    if scalar:
-        qvar_calc = 'CALC'
-    else:
-        qvar_calc = None
+    if vels_from_ssha:
 
-    ds = calc_advection(ds, qvar=qvar_calc, uvar=uvar, vvar=vvar, xvar='num_pixels', yvar='num_lines', dx=swot_dx, dy=swot_dx)
-    ds["direction"] = direction_by_swath
-    if time_by_swath is not None:
-        ds["time"] = time_by_swath
-    print("Calculated advection")
+        if lowpass_filter:
+            da = ds["ssha_filtered"]  # dims likely ('swath_num', 'num_lines', 'num_pixels')
 
-    if len(ds['num_pixels']) < len(ds['num_lines']):
-        larger_dim = 'num_lines'
-    else:
-        larger_dim = 'num_pixels'
+            swot_dx_km = swot_dx / 1000.0
+            k_cut = 1.0 / lowpass_filter
+            nyq = 0.5 / swot_dx_km
+            wn = min(0.99, k_cut / nyq)
 
-    # Calculate ASFs
-    ds_list = [
-        compute_asf(
-            ds,
-            shift_func="shift",
-            uvar=uvar,
-            vvar=vvar,
-            qvar=scalar,
-            xvar='num_pixels',
-            yvar='num_lines',
-            shiftnum=sh,
-            full=True,
-            just_mean=True,
+            sos = signal.butter(4, wn, btype="lowpass", output="sos")
+
+            line_axis = da.get_axis_num("num_lines")
+            n_lines = da.sizes["num_lines"]
+
+            # Interpolate NaNs and detrend each along-track profile before filtering.
+            arr = da.values.astype(float, copy=True)
+            arr_work = np.moveaxis(arr, line_axis, 0)
+            arr_2d = arr_work.reshape(n_lines, -1)
+            idx = np.arange(n_lines)
+
+            for col in range(arr_2d.shape[1]):
+                y = arr_2d[:, col]
+                good = np.isfinite(y)
+                if good.sum() < 2:
+                    arr_2d[:, col] = np.nan
+                    continue
+                y_fill = np.interp(idx, idx[good], y[good])
+                arr_2d[:, col] = signal.detrend(y_fill, type="linear")
+
+            if n_lines > 3:
+                padlen = min(15, n_lines - 1)
+                arr_lp_2d = signal.sosfiltfilt(sos, arr_2d, axis=0, padlen=padlen)
+                arr_lp = np.moveaxis(arr_lp_2d.reshape(arr_work.shape), 0, line_axis)
+            else:
+                arr_lp = arr
+
+            ds["ssha_filtered"] = xr.DataArray(arr_lp, dims=da.dims, coords=da.coords)
+            print(f"Applied low-pass filter to SSHa with cutoff wavelength {lowpass_filter} km")
+            filename += f"_lowpass_{lowpass_filter}km"
+
+
+
+        # Calculate geostrophic velocities from SSHa
+        omega = 7.2921e-5
+        g = 9.81 
+        ds['f'] = 2 * omega * np.sin(ds.latitude * np.pi/180)
+
+        ds['dssha_filtered_ddnum_lines'] = ds['ssha_filtered'].differentiate('num_lines') / swot_dx
+        ds['dssha_filtered_ddnum_pixels'] = ds['ssha_filtered'].differentiate('num_pixels') / swot_dx
+        ds['ugos_from_ssha'] = - (g / ds['f']) * ds['dssha_filtered_ddnum_lines']
+        ds['vgos_from_ssha'] = (g / ds['f']) * ds['dssha_filtered_ddnum_pixels']
+
+        uvar = 'ugos_from_ssha'
+        vvar = 'vgos_from_ssha'
+        print("Calculated geostrophic velocities from SSHa")
+
+    if lowpass_filter:
+        da_uvar = ds[uvar]  # dims ('swath_num', 'num_lines', 'num_pixels')
+        da_vvar = ds[vvar]  # dims ('swath_num', 'num_lines', 'num_pixels')
+
+        swot_dx_km = swot_dx / 1000.0
+        k_cut = 1.0 / lowpass_filter
+        nyq = 0.5 / swot_dx_km
+        wn = min(0.99, k_cut / nyq)
+
+        sos = signal.butter(4, wn, btype="lowpass", output="sos")
+
+        for da in [da_uvar, da_vvar]:
+
+            line_axis = da.get_axis_num("num_lines")
+            n_lines = da.sizes["num_lines"]
+
+            # Interpolate NaNs and detrend each along-track profile before filtering.
+            arr = da.values.astype(float, copy=True)
+            arr_work = np.moveaxis(arr, line_axis, 0)
+            arr_2d = arr_work.reshape(n_lines, -1)
+            idx = np.arange(n_lines)
+
+            for col in range(arr_2d.shape[1]):
+                y = arr_2d[:, col]
+                good = np.isfinite(y)
+                if good.sum() < 2:
+                    arr_2d[:, col] = np.nan
+                    continue
+                y_fill = np.interp(idx, idx[good], y[good])
+                arr_2d[:, col] = signal.detrend(y_fill, type="linear")
+
+            if n_lines > 3:
+                padlen = min(15, n_lines - 1)
+                arr_lp_2d = signal.sosfiltfilt(sos, arr_2d, axis=0, padlen=padlen)
+                arr_lp = np.moveaxis(arr_lp_2d.reshape(arr_work.shape), 0, line_axis)
+            else:
+                arr_lp = arr
+
+            ds[da.name + "_lowpass"] = xr.DataArray(arr_lp, dims=da.dims, coords=da.coords)
+
+        print(f"Applied low-pass filter to geostrophic velocities with cutoff wavelength {lowpass_filter} km")
+        filename += f"_lowpass_{lowpass_filter}km"
+
+        uvar = uvar + "_lowpass"
+        vvar = vvar + "_lowpass"
+
+    if ASF:
+        # Calculate advection
+        if scalar:
+            qvar_calc = 'CALC'
+        else:
+            qvar_calc = None
+
+        ds = calc_advection(ds, qvar=qvar_calc, uvar=uvar, vvar=vvar, xvar='num_pixels', yvar='num_lines', dx=swot_dx, dy=swot_dx)
+        ds["direction"] = direction_by_swath
+        if time_by_swath is not None:
+            ds["time"] = time_by_swath
+        print("Calculated advection")
+
+        if len(ds['num_pixels']) < len(ds['num_lines']):
+            larger_dim = 'num_lines'
+        else:
+            larger_dim = 'num_pixels'
+
+        # Calculate ASFs
+        ds_list = [
+            compute_asf(
+                ds,
+                shift_func="shift",
+                uvar=uvar,
+                vvar=vvar,
+                qvar=scalar,
+                xvar='num_pixels',
+                yvar='num_lines',
+                shiftnum=sh,
+                full=True,
+                just_mean=True,
+            )
+            for sh in range(len(ds[larger_dim]) // reduce_xd_num)
+        ]
+
+        # Compute ASFs
+        ds_list_computed = dask.compute(*ds_list)
+        print("Computed ASFs")
+        # Set up ASF DataArray objects
+
+        if scalar:
+
+            ds_list_computed_asf = [ds[0] for ds in ds_list_computed]
+            ds_list_computed_asfq = [ds[1] for ds in ds_list_computed]
+            ds_computed = format_datasets(
+                ds_list_computed_asf, swot_dx, swot_dx, sf_type="asf", xvar='num_pixels', yvar='num_lines', dim='swath_num'
         )
-        for sh in range(len(ds[larger_dim]) // reduce_xd_num)
-    ]
 
-    # Compute ASFs
-    ds_list_computed = dask.compute(*ds_list)
-    print("Computed ASFs")
-    # Set up ASF DataArray objects
+            ds_computed_asfq = format_datasets(
+                ds_list_computed_asfq, swot_dx, swot_dx, sf_type="asfq", xvar='num_pixels', yvar='num_lines', dim='swath_num'
+            )
+            ds_computed = xr.merge([ds_computed, ds_computed_asfq])
+            filename += f"_{scalar}"
+            print("Formatted ASFs with scalar")
 
-    if scalar:
-
-        ds_list_computed_asf = [ds[0] for ds in ds_list_computed]
-        ds_list_computed_asfq = [ds[1] for ds in ds_list_computed]
-        ds_computed = format_datasets(
-            ds_list_computed_asf, swot_dx, swot_dx, sf_type="asf", xvar='num_pixels', yvar='num_lines', dim='swath_num'
-    )
-
-        ds_computed_asfq = format_datasets(
-            ds_list_computed_asfq, swot_dx, swot_dx, sf_type="asfq", xvar='num_pixels', yvar='num_lines', dim='swath_num'
-        )
-        ds_computed = xr.merge([ds_computed, ds_computed_asfq])
-        filename += f"_{scalar}"
-        print("Formatted ASFs with scalar")
-
-    else:
-        
-        ds_computed = format_datasets(
-            ds_list_computed, swot_dx, swot_dx, sf_type="asf", xvar='num_pixels', yvar='num_lines', dim='swath_num'
-        )
-        print("Formatted ASFs without scalar")
+        else:
+            
+            ds_computed = format_datasets(
+                ds_list_computed, swot_dx, swot_dx, sf_type="asf", xvar='num_pixels', yvar='num_lines', dim='swath_num'
+            )
+            print("Formatted ASFs without scalar")
     
     if LLL:
         # Calculate LLL SFs
@@ -2526,11 +2752,11 @@ def compute_and_save_SWOT_L3(
 
     if CG: 
         sizes = np.logspace(0, 2.5, 50)
-        delayed_coarse_grain = dask.delayed(coarse_grain)                                       
-        print("Delayed coarse graining")
+        # delayed_coarse_grain = dask.delayed(coarse_grain)                                       
+        # print("Delayed coarse graining")
 
         ds_cg_list = [
-            delayed_coarse_grain(
+            coarse_grain(
                 ds.isel(swath_num=i),
                 filter="astropy",
                 uvar=uvar,
@@ -2540,15 +2766,16 @@ def compute_and_save_SWOT_L3(
                 qvar=scalar,
                 dx=swot_dx,
                 dy=swot_dx,
-                kwargs={"kernel": Tophat2DKernel(s)},
+                kwargs={"kernel": Tophat2DKernel(s), "fill_value": np.nan},
             )
             for s in sizes
             for i in range(len(ds['swath_num']))
         ]
 
-        print("Set up coarse graining")
+        # print("Set up coarse graining")
 
-        ds_cg_list_computed = dask.compute(*ds_cg_list)
+        # ds_cg_list_computed = dask.compute(*ds_cg_list)
+        ds_cg_list_computed = ds_cg_list
         print("Computed coarse graining")            
 
         if scalar is None:
@@ -2598,7 +2825,9 @@ def compute_and_save_SWOT_L3(
         filename += "_CG"
 
     # Save to netCDF and use xr.merge to combine datasets if they exist
-    datasets_to_merge = [ds_computed]
+    datasets_to_merge = []
+    if ASF:
+        datasets_to_merge.append(ds_computed)
     if LLL:
         datasets_to_merge.append(ds_LLL_computed)
     if CG:
@@ -2616,7 +2845,7 @@ def compute_and_save_SWOT_L3(
     assert "direction" in ds_all.variables, "Missing 'direction' in output dataset before NetCDF write"
     assert "time" in ds_all.variables, "Missing 'time' in output dataset before NetCDF write"
 
-    filename += "_filtered_vels" if filter_vels else "_unfiltered_vels"
+    filename += "_vels_from_ssha" if vels_from_ssha else f"_{uvar}_{vvar}"
 
     datetime_str = pd.Timestamp.now().strftime("%Y%m%d_%H%M%S")
     ds_all.to_netcdf(f"{outpath}/{region_name}/{datetime_str}_{filename}.nc")

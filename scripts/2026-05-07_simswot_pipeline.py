@@ -13,24 +13,6 @@ import xarray as xr
 
 warnings.filterwarnings("ignore")
 
-region_dict = {
-    'acc': {'lat_north': -53, 'lat_south': -57.5, 'lon_east': 158, 'lon_west': 148, 'reduce_xd_num': 1},
-    'nwpacific': {'lat_north': 23, 'lat_south': 19, 'lon_east': 137, 'lon_west': 132, 'reduce_xd_num': 1},
-    'capebasin': {'lat_north': -41.01421, 'lat_south': -44.99279, 'lon_east': 16, 'lon_west': 11, 'reduce_xd_num': 1},
-    'newcaledonia': {'lat_north': -22, 'lat_south': -26, 'lon_east': 171, 'lon_west': 166, 'reduce_xd_num': 1},
-    'nwaustralia': {'lat_north': -11, 'lat_south': -15, 'lon_east': 125, 'lon_west': 120, 'reduce_xd_num': 1},
-    'westatlantic': {'lat_north': 38.7, 'lat_south': 32.7, 'lon_east': -73, 'lon_west': -76, 'reduce_xd_num': 1},
-    'labradorsea': {'lat_north': 63.79824, 'lat_south': 59.5549, 'lon_east': -58.52856, 'lon_west': -63.61784, 'reduce_xd_num': 1},
-    # 'Florida': {'lat_north': 29, 'lat_south': 24, 'lon_east': -77, 'lon_west': -82, 'reduce_xd_num': 1},
-    # 'GrandBanks': {'lat_north': 40, 'lat_south': 35, 'lon_east': -45, 'lon_west': -50, 'reduce_xd_num': 1},
-    # 'Arbic': {'lat_north': 43, 'lat_south': 27.5, 'lon_east': -40, 'lon_west': -60, 'reduce_xd_num': 1},
-    # 'Equator': {'lat_north': 5, 'lat_south': -5, 'lon_east': -10, 'lon_west': -35, 'reduce_xd_num': 1},
-    # 'Interior': {'lat_north': 32, 'lat_south': 22, 'lon_east': -30, 'lon_west': -42, 'reduce_xd_num': 1},
-    # 'GulfStream': {'southwest': (-80, 25), 'southeast': (-35, 25), 'northwest': (-80, 39), 'northeast': (-35, 49), 'reduce_xd_num': 1}
-}
-
-
-
 # Configure Dask memory settings
 dask.config.set({
     "distributed.worker.memory.target": 0.7,
@@ -72,16 +54,28 @@ class RunTimeoutError(TimeoutError):
 def _timeout_handler(signum, frame):
     raise RunTimeoutError("Run exceeded timeout window without completion")
 
-def matching_outputs(region_output_dir, suffix, region, cycnum):
+def matching_outputs(region_output_dir, suffix, region, cycnum, passnum):
+
+    if passnum is None:
+        return [
+            f for f in os.listdir(region_output_dir)
+            if (
+                f.endswith(".nc")
+                and suffix in f
+                and f"simSWOT_{region}_cycle_{cycnum}" in f
+            )
+        ]
+
+    else:
     
-    return [
-        f for f in os.listdir(region_output_dir)
-        if (
-            f.endswith(".nc")
-            and suffix in f
-            and f"simSWOT_{region}_cycle_{cycnum}" in f
-        )
-    ]
+        return [
+            f for f in os.listdir(region_output_dir)
+            if (
+                f.endswith(".nc")
+                and suffix in f
+                and f"simSWOT_{region}_cycle_{cycnum}_pass_{passnum}" in f
+            )
+        ]
 
 # macOS supports SIGALRM (this notebook appears to run on macOS)
 signal.signal(signal.SIGALRM, _timeout_handler)
@@ -105,120 +99,152 @@ region_skips = [
     # "newcaledonia", "already processed",
 ]
 
-def simswot_pipeline(SIMSWOT_PHASE, client, output_dir, run_new, ASF, LLL, CG, scalar, Bessels, timemean_removal_method, cleaned, taper_SF, flip_swath, coarsen, max_cycles=None):
+def simswot_pipeline(SIMSWOT_PHASE, client, region_dict, output_dir, run_new, ASF, LLL, CG, scalar, Bessels, timemean_removal_method, cleaned, taper_SF, flip_swath, coarsen, run_by_pass, max_cycles=None):
 
-    try:
-        print(f"Starting SWOT L3 pipeline for phase: {SIMSWOT_PHASE}")
+    print(f"Starting SWOT L3 pipeline for phase: {SIMSWOT_PHASE}")
 
-        parent_dir = f"/Volumes/Promise Disk/data/simulated_swot/{SIMSWOT_PHASE}"
-        glob_pattern = f"{parent_dir}/*.nc"
+    parent_dir = f"/Volumes/Promise Disk/data/simulated_swot/{SIMSWOT_PHASE}"
+    glob_pattern = f"{parent_dir}/*.nc"
 
-        file_paths = glob.glob(glob_pattern)
-        mean_filepath = f"{parent_dir}/*Expert_Pass*_Mean*.nc"
+    file_paths = glob.glob(glob_pattern)
+    mean_filepath = f"{parent_dir}/*Expert_Pass*_Mean*.nc"
 
-        cycles = sorted(set(
-            re.search(r"Expert_(\d+)", os.path.basename(fp)).group(1).zfill(3)
-            for fp in file_paths if re.search(r"Expert_(\d+)", os.path.basename(fp))
-        ))
+    cycles = sorted(set(
+        re.search(r"Expert_(\d+)", os.path.basename(fp)).group(1).zfill(3)
+        for fp in file_paths if re.search(r"Expert_(\d+)", os.path.basename(fp))
+    ))
+    passes = sorted(set(
+        re.search(r"Expert_(\d+)_(\d+)", os.path.basename(fp)).group(2).zfill(3)
+        for fp in file_paths if re.search(r"Expert_(\d+)_(\d+)", os.path.basename(fp))
+    ))
 
-        for idx, cycnum in enumerate(cycles):
-            if max_cycles is not None and int(max_cycles) > 0 and idx >= int(max_cycles):
-                print(f"Reached max_cycles limit of {max_cycles}. Stopping further processing.")
-                break
-            print(f"\nProcessing cycle: {cycnum} of {len(cycles)}")
+    # toggle passes on and off
+    if run_by_pass is False:
+        passes = [None]
 
+    
+    for cycnum in cycles:
 
-            for region, params in region_dict.items():
-                if region in region_skips:
-                    print(f"Skipping region: {region}, {region_skips[region_skips.index(region) + 1]}")
-                    continue
+        if max_cycles is not None and int(max_cycles) > 0 and int(cycnum) > int(max_cycles):
+            print(f"Reached max_cycles limit of {max_cycles}. Stopping further processing.")
+            break
 
-                reduce_xd_num = params["reduce_xd_num"]
-                lat_north = params["lat_north"]
-                lat_south = params["lat_south"]
-                lon_east = params["lon_east"]
-                lon_west = params["lon_west"]
+        for passnum in passes:
 
-                # convert negative longitudes to 0..360
-                if lon_west < 0:
-                    lon_west += 360
-                if lon_east < 0:
-                    lon_east += 360
+                print(f"\nProcessing cycle {cycnum} / {len(cycles)}, pass {passnum} / {len(passes)}") if passnum is not None else print(f"\nProcessing cycle {cycnum} / {len(cycles)}")
 
-                print(f"Processing region: {region} with reduce_xd_num: {reduce_xd_num}")
-
-                region_output_dir = os.path.join(output_dir, region)
-                os.makedirs(region_output_dir, exist_ok=True)
-
-                suffix = ""
-                suffix += f"_{region}_cycle_{cycnum}"
-                suffix += f"_coarsen_to_1div{(48 / coarsen):.1f}deg" if coarsen else ""
-                suffix += f"_timemean_removed_{timemean_removal_method}" if timemean_removal_method else ""
-                suffix += "_cleaned" if cleaned else ""
-                suffix += "_flipped_swath" if flip_swath else ""
-                suffix += f"{scalar}" if scalar else ""
-                suffix += "_LLL" if LLL else ""
-                suffix += "_Bessels" if Bessels else ""
-                suffix += "_tapered" if taper_SF else ""
-                suffix += "_CG" if CG else ""
-                print(f"Output filename suffix: {suffix}")
-
-                # skip completed
-                if not run_new:
-                    existing_files = matching_outputs(region_output_dir, suffix, region, cycnum)
-                    if existing_files:
-                        print(f"Skipping cycle {cycnum} for region {region} as output file already exists: {existing_files[0]}")
+                for region, params in region_dict.items():
+                    if region in region_skips:
+                        print(f"Skipping region: {region}, {region_skips[region_skips.index(region) + 1]}")
                         continue
-                print(f"Client dashboard link: {client.dashboard_link}")
-                xsfuncs.compute_and_save_simswot(
-                            filepath=glob_pattern,
-                            mean_filepath=mean_filepath,
-                            prepadded_mfdataset=None,
-                            expand_cyclemean_num=None,
-                            outpath=output_dir,
-                            region_name=region,
-                            cycle_num=cycnum,
-                            lat_north=lat_north,
-                            lat_south=lat_south,
-                            lon_east=lon_east,
-                            lon_west=lon_west,
-                            ASF=ASF,
-                            LLL=LLL,
-                            CG=CG,
-                            cleaned=cleaned,
-                            reduce_xd_num=reduce_xd_num,
-                            scalar=scalar,
-                            Bessels=Bessels,
-                            timemean_removal_method=timemean_removal_method,
-                            taper_SF=taper_SF,
-                            flip_swath=flip_swath,
-                            coarsen=coarsen,
-                        )
+
+                    reduce_xd_num = params["reduce_xd_num"]
+                    lat_north = params["lat_north"]
+                    lat_south = params["lat_south"]
+                    lon_east = params["lon_east"]
+                    lon_west = params["lon_west"]
+
+                    # convert negative longitudes to 0..360
+                    if lon_west < 0:
+                        lon_west += 360
+                    if lon_east < 0:
+                        lon_east += 360
+
+                    print(f"Processing region: {region} with reduce_xd_num: {reduce_xd_num}")
+
+                    region_output_dir = os.path.join(output_dir, region)
+                    os.makedirs(region_output_dir, exist_ok=True)
+
+                    suffix = f"_{region}_cycle_{cycnum}"
+                    suffix += f"_pass_{passnum}" if passnum is not None else ""
+                    suffix += f"_coarsen_to_1div{(48 / coarsen):.1f}deg" if coarsen else ""
+                    suffix += f"_timemean_removed_{timemean_removal_method}" if timemean_removal_method else ""
+                    suffix += "_cleaned" if cleaned else ""
+                    suffix += "_flipped_swath" if flip_swath else ""
+                    suffix += f"{scalar}" if scalar else ""
+                    suffix += "_LLL" if LLL else ""
+                    suffix += "_Bessels" if Bessels else ""
+                    suffix += "_tapered" if taper_SF else ""
+                    suffix += "_CG" if CG else ""
+                    print(f"Output filename suffix: {suffix}")
+
+                    # skip completed
+                    if not run_new:
+                        existing_files = matching_outputs(region_output_dir, suffix, region, cycnum, passnum)
+                        if existing_files:
+                            print(f"Skipping cycle {cycnum} pass {passnum} for region {region} as output file already exists: {existing_files[0]}") if passnum is not None else print(f"Skipping cycle {cycnum} for region {region} as output file already exists: {existing_files[0]}")
+                            continue
+                    print(f"Client dashboard link: {client.dashboard_link}")
+
+                    try:
+                        xsfuncs.compute_and_save_simswot(
+                                    filepath=glob_pattern,
+                                    mean_filepath=mean_filepath,
+                                    prepadded_mfdataset=None,
+                                    expand_cyclemean_num=None,
+                                    outpath=output_dir,
+                                    region_name=region,
+                                    cycle_num=cycnum,
+                                    pass_num=passnum,
+                                    lat_north=lat_north,
+                                    lat_south=lat_south,
+                                    lon_east=lon_east,
+                                    lon_west=lon_west,
+                                    ASF=ASF,
+                                    LLL=LLL,
+                                    CG=CG,
+                                    cleaned=cleaned,
+                                    reduce_xd_num=reduce_xd_num,
+                                    scalar=scalar,
+                                    Bessels=Bessels,
+                                    timemean_removal_method=timemean_removal_method,
+                                    taper_SF=taper_SF,
+                                    flip_swath=flip_swath,
+                                    coarsen=coarsen,
+                                )
+
+                    except IndexError as e:
+                        print(f"Skipping region {region} cycle {cycnum} pass {passnum} due to IndexError: {e}.")
                 
-                # run memory cleanup after each region/cycle
-                client = reset_client(client)
+                    
+                    # run memory cleanup after each region/cycle
+                    # client = reset_client(client)
 
-    except IndexError as e:
-        print(f"Skipping region {region} cycle {cycnum} due to IndexError: {e}.")
 
-            
 if __name__ == "__main__":
     client = create_client()
+
+    region_dict = {
+        # 'acc': {'lat_north': -53, 'lat_south': -57.5, 'lon_east': 158, 'lon_west': 148, 'reduce_xd_num': 1},
+        'nwpacific': {'lat_north': 23, 'lat_south': 19, 'lon_east': 137, 'lon_west': 132, 'reduce_xd_num': 1},
+        # 'capebasin': {'lat_north': -41.01421, 'lat_south': -44.99279, 'lon_east': 16, 'lon_west': 11, 'reduce_xd_num': 1},
+        # 'newcaledonia': {'lat_north': -22, 'lat_south': -26, 'lon_east': 171, 'lon_west': 166, 'reduce_xd_num': 1},
+        # 'nwaustralia': {'lat_north': -11, 'lat_south': -15, 'lon_east': 125, 'lon_west': 120, 'reduce_xd_num': 1},
+        # 'westatlantic': {'lat_north': 38.7, 'lat_south': 32.7, 'lon_east': -73, 'lon_west': -76, 'reduce_xd_num': 1},
+        # 'labradorsea': {'lat_north': 63.79824, 'lat_south': 59.5549, 'lon_east': -58.52856, 'lon_west': -63.61784, 'reduce_xd_num': 1},
+        # 'Florida': {'lat_north': 29, 'lat_south': 24, 'lon_east': -77, 'lon_west': -82, 'reduce_xd_num': 1},
+        # 'GrandBanks': {'lat_north': 40, 'lat_south': 35, 'lon_east': -45, 'lon_west': -50, 'reduce_xd_num': 1},
+        # 'Arbic': {'lat_north': 43, 'lat_south': 27.5, 'lon_east': -40, 'lon_west': -60, 'reduce_xd_num': 1},
+        # 'Equator': {'lat_north': 5, 'lat_south': -5, 'lon_east': -10, 'lon_west': -35, 'reduce_xd_num': 1},
+        # 'Interior': {'lat_north': 32, 'lat_south': 22, 'lon_east': -30, 'lon_west': -42, 'reduce_xd_num': 1},
+        # 'GulfStream': {'southwest': (-80, 25), 'southeast': (-35, 25), 'northwest': (-80, 39), 'northeast': (-35, 49), 'reduce_xd_num': 1}
+    }
 
     ASF = True
     LLL = True
     CG = True
     scalar = None
-    Bessels = True
+    Bessels = False
     timemean_removal_method = "cycle_mean"  # options: None, "cycle_mean", "linear_fit"
     cleaned = False
-    taper_SF = True
+    taper_SF = False
     flip_swath = False
     coarsen = None # coarsen from 1/48 deg to 1/9.6 deg resolution
 
-    SIMSWOT_PHASE = "science_phase" # options: "fast_phase", "science_phase"
-    output_dir = f"data/simSWOT/2026-05-27/{SIMSWOT_PHASE}"
+    SIMSWOT_PHASE = "fast_phase" # options: "fast_phase", "science_phase"
+    output_dir = f"data/simSWOT/2026-08-19/{SIMSWOT_PHASE}"
     run_new = False
-    max_cycles = None # set to a string representing an integer to limit number of cycles processed for testing
+    run_by_pass = True
+    max_cycles = "010" # set to a string representing an integer to limit number of cycles processed for testing
 
-    simswot_pipeline(SIMSWOT_PHASE, client, output_dir, run_new, ASF, LLL, CG, scalar, Bessels, timemean_removal_method, cleaned, taper_SF, flip_swath, coarsen, max_cycles)
+    simswot_pipeline(SIMSWOT_PHASE, client, region_dict, output_dir, run_new, ASF, LLL, CG, scalar, Bessels, timemean_removal_method, cleaned, taper_SF, flip_swath, coarsen, run_by_pass, max_cycles)
