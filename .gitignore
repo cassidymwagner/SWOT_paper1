@@ -226,3 +226,6 @@ __marimo__/
 
 # Thousands of snapshots
 figures/2026-10-07_untracked/*
+
+# Symlink/alias
+data
